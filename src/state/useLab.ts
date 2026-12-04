@@ -47,6 +47,13 @@ function persistScene(rec: SceneRecord): void {
   void putSceneRecord(rec);
 }
 
+/** 读-改-写 appmeta，保留薄膜模式写入的 mode/currentFilmProjectId 字段 */
+function persistMeta(currentSceneId: string | null): void {
+  void getAppMeta().then((meta) => {
+    void putAppMeta({ ...meta, currentSceneId });
+  });
+}
+
 export function useLab() {
   const [ready, setReady] = useState(false);
   const [sceneRecord, setSceneRecord] = useState<SceneRecord | null>(null);
@@ -95,7 +102,7 @@ export function useLab() {
           updatedAt: Date.now(),
         };
         await putSceneRecord(rec);
-        await putAppMeta({ key: 'app', currentSceneId: rec.id });
+        persistMeta(rec.id);
         scenes = [rec];
       }
       if (cancelled) return;
@@ -148,7 +155,7 @@ export function useLab() {
   const saveScene = useCallback((rec: SceneRecord) => {
     setSceneRecord(rec);
     persistScene(rec);
-    void putAppMeta({ key: 'app', currentSceneId: rec.id });
+    persistMeta(rec.id);
     setAllScenes((prev) => {
       const idx = prev.findIndex((s) => s.id === rec.id);
       const next = [...prev];
@@ -172,7 +179,7 @@ export function useLab() {
           updatedAt: Date.now(),
         };
         persistScene(rec);
-        void putAppMeta({ key: 'app', currentSceneId: rec.id });
+        persistMeta(rec.id);
         setAllScenes((old) => {
           const idx = old.findIndex((s) => s.id === rec.id);
           const next = [...old];

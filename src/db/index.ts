@@ -1,20 +1,29 @@
 /**
  * IndexedDB 落盘层。
  *
- * 三个对象库：
+ * v1（分光实验台）三个对象库：
  * - scenes      ：装置 + 撤销/重做历史；
  * - experiments ：追迹实验，按 sceneId#sceneSignature 内容寻址。
  *   装置一旦变化签名即变，旧分光树保留为“旧实验”，新计算绝不会拼入旧子支；
  * - appmeta     ：当前打开的场景/实验等应用状态。
+ *
+ * v2（薄膜设计模式）新增三个对象库，与分光数据互不污染：
+ * - film-projects    ：薄膜项目（双方案膜系、网格、目标）+ 撤销/重做历史；
+ * - film-evaluations ：逐点复数求值结果，按 项目#方案#膜系签名#网格签名 内容寻址，
+ *   层序或网格变化即换键，旧矩阵不得替新层序确认；
+ * - film-qualified   ：合格确认谱（追加式历史，只覆盖确认时的有限网格）。
  *
  * TraceState 自带 frontier（待追支路），因此取消、刷新后可原样恢复并继续同一次追踪。
  */
 import type { Scene } from '../engine/devices';
 import type { TraceState } from '../engine/tracer';
 import type { SchedulePolicy } from '../engine/devices';
+import type { FilmProject, QualifiedConfirmation } from '../engine/film/model';
+import type { SpectrumEvaluation } from '../engine/film/spectrum';
+import type { WavelengthTreeWork } from '../engine/film/productTree';
 
 const DB_NAME = 'beam-splitting-lab';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 export interface SceneRecord {
   id: string;
@@ -44,11 +53,15 @@ export interface ExperimentRecord {
 export interface AppMeta {
   key: 'app';
   currentSceneId: string | null;
+  /** v2：应用模式（缺省视为分光实验台） */
+  mode?: 'beam' | 'film';
+  /** v2：薄膜模式下当前打开的项目 id */
+  currentFilmProjectId?: string | null;
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
-function openDb(): Promise<IDBDatabase> {
+export function openDb(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
@@ -64,6 +77,18 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains('appmeta')) {
         db.createObjectStore('appmeta', { keyPath: 'key' });
       }
+      // v2 新增：薄膜设计三库
+      if (!db.objectStoreNames.contains('film-projects')) {
+        db.createObjectStore('film-projects', { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains('film-evaluations')) {
+        const store = db.createObjectStore('film-evaluations', { keyPath: 'key' });
+        store.createIndex('projectId', 'projectId', { unique: false });
+      }
+      if (!db.objectStoreNames.contains('film-qualified')) {
+        const store = db.createObjectStore('film-qualified', { keyPath: 'id' });
+        store.createIndex('projectId', 'projectId', { unique: false });
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -71,7 +96,7 @@ function openDb(): Promise<IDBDatabase> {
   return dbPromise;
 }
 
-function tx<T>(
+export function tx<T>(
   store: string,
   mode: IDBTransactionMode,
   fn: (s: IDBObjectStore) => IDBRequest<T>,
@@ -152,7 +177,7 @@ export async function putAppMeta(meta: AppMeta): Promise<void> {
 export async function wipeAll(): Promise<void> {
   const db = await openDb();
   await Promise.all(
-    ['scenes', 'experiments', 'appmeta'].map(
+    ['scenes', 'experiments', 'appmeta', 'film-projects', 'film-evaluations', 'film-qualified'].map(
       (name) =>
         new Promise<void>((resolve, reject) => {
           const t = db.transaction(name, 'readwrite');
@@ -162,4 +187,103 @@ export async function wipeAll(): Promise<void> {
         }),
     ),
   );
+}
+
+// ---------------- 薄膜设计模式（v2） ----------------
+
+export interface FilmProjectRecord {
+  id: string;
+  project: FilmProject;
+  past: FilmProject[];
+  future: FilmProject[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface FilmEvaluationRecord {
+  /** `${projectId}#${stackKey}#${stackSig}#${gridSig}`：层序或网格一变即换键 */
+  key: string;
+  projectId: string;
+  stackKey: 'A' | 'B';
+  stackSig: string;
+  gridSig: string;
+  targetSig: string;
+  /** 逐点复数结果（含逐层矩阵、总矩阵 A/B/C/D、Y/r/t、失败原因） */
+  evaluation: SpectrumEvaluation;
+  /** 每波长初次准备 + 历次改层的工作量（积树路径才有） */
+  workLedger: WavelengthTreeWork[] | null;
+  /** 求值时的层序 token；确认合格前必须与当前膜系逐一比对 */
+  layerOrderToken: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export function filmEvaluationKey(
+  projectId: string,
+  stackKey: 'A' | 'B',
+  stackSig: string,
+  gridSig: string,
+): string {
+  return `${projectId}#${stackKey}#${stackSig}#${gridSig}`;
+}
+
+export async function putFilmProjectRecord(rec: FilmProjectRecord): Promise<void> {
+  await tx('film-projects', 'readwrite', (s) => s.put(rec));
+}
+
+export async function getFilmProjectRecord(id: string): Promise<FilmProjectRecord | undefined> {
+  return tx('film-projects', 'readonly', (s) => s.get(id) as IDBRequest<FilmProjectRecord | undefined>);
+}
+
+export async function listFilmProjectRecords(): Promise<FilmProjectRecord[]> {
+  return tx('film-projects', 'readonly', (s) => s.getAll() as IDBRequest<FilmProjectRecord[]>);
+}
+
+export async function deleteFilmProjectRecord(id: string): Promise<void> {
+  await tx('film-projects', 'readwrite', (s) => s.delete(id));
+  const evals = await listFilmEvaluationsOfProject(id);
+  await Promise.all(evals.map((e) => deleteFilmEvaluation(e.key)));
+  const qualified = await listFilmQualifiedOfProject(id);
+  await Promise.all(qualified.map((q) => deleteFilmQualified(q.id)));
+}
+
+export async function putFilmEvaluation(rec: FilmEvaluationRecord): Promise<void> {
+  await tx('film-evaluations', 'readwrite', (s) => s.put(rec));
+}
+
+export async function getFilmEvaluation(key: string): Promise<FilmEvaluationRecord | undefined> {
+  return tx('film-evaluations', 'readonly', (s) => s.get(key) as IDBRequest<FilmEvaluationRecord | undefined>);
+}
+
+export async function listFilmEvaluationsOfProject(projectId: string): Promise<FilmEvaluationRecord[]> {
+  const db = await openDb();
+  return new Promise<FilmEvaluationRecord[]>((resolve, reject) => {
+    const t = db.transaction('film-evaluations', 'readonly');
+    const req = t.objectStore('film-evaluations').index('projectId').getAll(projectId) as IDBRequest<FilmEvaluationRecord[]>;
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function deleteFilmEvaluation(key: string): Promise<void> {
+  await tx('film-evaluations', 'readwrite', (s) => s.delete(key));
+}
+
+/** 合格确认谱：追加式留存，永不因新编辑而覆盖 */
+export async function putFilmQualified(rec: QualifiedConfirmation): Promise<void> {
+  await tx('film-qualified', 'readwrite', (s) => s.put(rec));
+}
+
+export async function listFilmQualifiedOfProject(projectId: string): Promise<QualifiedConfirmation[]> {
+  const db = await openDb();
+  return new Promise<QualifiedConfirmation[]>((resolve, reject) => {
+    const t = db.transaction('film-qualified', 'readonly');
+    const req = t.objectStore('film-qualified').index('projectId').getAll(projectId) as IDBRequest<QualifiedConfirmation[]>;
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function deleteFilmQualified(id: string): Promise<void> {
+  await tx('film-qualified', 'readwrite', (s) => s.delete(id));
 }

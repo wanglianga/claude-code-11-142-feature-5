@@ -3,7 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
-  "description": "浏览器分光实验台：二维几何光线追迹 + 菲涅尔标量能量账 + SVG 分支光路 + IndexedDB 落盘",
+  "description": "浏览器实验台：二维几何光线追迹 + 菲涅尔标量能量账（分光模式），法向入射多层薄膜传输矩阵干涉谱与有序积树复用（薄膜模式），SVG 可视化 + IndexedDB 落盘",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

@@ -1,13 +1,38 @@
-import { useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useLab } from './state/useLab';
 import { SCENARIOS } from './engine/scenarios';
 import { buildConfirmationSvg, buildExport, parseExport } from './engine/export';
+import { getAppMeta, putAppMeta } from './db';
 import { downloadText, readTextFile, safeFileName } from './ui/download';
 import SceneSvg from './ui/SceneSvg';
 import { DevicePanel, LedgerPanel, TracePanel } from './ui/Panels';
 import { BranchTree, ExperimentList } from './ui/BranchTree';
+import { FilmApp } from './ui/film/FilmApp';
+
+type AppMode = 'beam' | 'film';
 
 export default function App() {
+  const [mode, setMode] = useState<AppMode>('beam');
+
+  // 恢复上次模式（best-effort，不阻塞首屏）
+  useEffect(() => {
+    void getAppMeta().then((meta) => {
+      if (meta.mode === 'film' || meta.mode === 'beam') setMode(meta.mode);
+    });
+  }, []);
+
+  const switchMode = (next: AppMode) => {
+    setMode(next);
+    void getAppMeta().then((meta) => void putAppMeta({ ...meta, mode: next }));
+  };
+
+  if (mode === 'film') {
+    return <FilmApp onSwitchMode={() => switchMode('beam')} />;
+  }
+  return <BeamLabView onSwitchToFilm={() => switchMode('film')} />;
+}
+
+function BeamLabView({ onSwitchToFilm }: { onSwitchToFilm: () => void }) {
   const lab = useLab();
   const fileRef = useRef<HTMLInputElement | null>(null);
 
@@ -51,6 +76,7 @@ export default function App() {
       <header className="topbar">
         <div className="brand">🔦 分光实验台 <span>Beam Splitting Lab</span></div>
         <div className="toolbar">
+          <button className="mode-switch" onClick={onSwitchToFilm}>🪞 薄膜设计模式</button>
           <label className="scene-select">
             装置
             <select
